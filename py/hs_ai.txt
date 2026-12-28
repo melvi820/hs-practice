@@ -1,0 +1,655 @@
+"""추천수 계산과 신경망. 화면(hs_gui.py)과 학습(hs_train.py)이 함께 쓴다."""
+import math
+import multiprocessing
+import os
+import pathlib
+import queue
+import random
+import time
+import zlib
+from itertools import chain
+
+import hs_engine as h
+
+try:
+    import numpy as np
+except ImportError:                 # numpy가 없으면 예전 방식(무작위 대전)만 쓴다
+    np = None
+
+HERE = pathlib.Path(__file__).parent
+
+
+def data_dir():
+    """기록과 학습 자료를 둘 곳. D드라이브가 있으면 D:\\hs_ai, 없으면 프로그램 옆 hs_ai_files."""
+    for path in ([pathlib.Path("D:/hs_ai")] if os.name == "nt" else []) + [HERE / "hs_ai_files"]:
+        try:
+            path.mkdir(parents=True, exist_ok=True)
+            test = path / f"write{os.getpid()}.tmp"
+            test.write_text("ok")
+            test.unlink()
+            return path
+        except OSError:
+            continue
+    return HERE
+
+
+def clone(g, me, shuffle=True):
+    """복사하면서 me가 모르는 상대 손패와 덱 순서는 새로 섞는다."""
+    n = g.snapshot()
+    for o, q in enumerate(n.p) if shuffle else ():
+        if o != me:
+            coins = [c for c in q.hand if c is h.COIN]
+            pool = [c for c in q.hand if c is not h.COIN] + q.deck
+            random.shuffle(pool)
+            k = len(q.hand) - len(coins)
+            q.hand, q.deck = coins + pool[:k], pool[k:]
+        else:
+            random.shuffle(q.deck)
+    return n
+
+
+def useless_coin(g, a):
+    """동전을 써도 새로 할 수 있는 게 없으면 추천에서 뺀다."""
+    if a[0] != "play" or g.p[g.turn].hand[a[1]].name != h.COIN.name:
+        return False
+
+    def options(s):
+        hand = s.p[s.turn].hand
+        return {(x[0], hand[x[1]].name if x[0] == "play" else None)
+                for x in s.legal_actions() if x[0] in ("play", "power")}
+
+    after = clone(g, g.turn)
+    after.step(a)
+    return not options(after) - options(g)
+
+
+KILL, SURE = [], 1000                # 찾아 둔 확정 킬 순서, 확정 킬로 표시할 횟수
+
+
+def _reach(g, me):
+    """이번 턴에 낼 수 있는 피해를 대충 크게 잡은 값. 어림도 없으면 킬을 찾지 않는다."""
+    p = g.p[me]
+    hit = sum(max(0, g.attack_value(me, u)) * (2 if "windfury" in u.keys else 1) for u in p.board if not u.is_loc and not u.dormant)
+    return hit + (p.weapon.atk if p.weapon else 0) + p.hero.atk + 3 + 9 * p.mana + 3 * len(p.hand)
+
+
+def lethal(g, seconds=.8):
+    """이번 턴에 반드시 이기는 순서를 찾는다. 운에 따라 달라지면 확정으로 치지 않는다."""
+    me = g.turn
+    foe = g.p[1 - me].hero
+    if g.over() or foe.hp + foe.armor > _reach(g, me):
+        return None
+    state, end = random.getstate(), time.time() + seconds
+    try:
+        base, seen, tries = clone(g, me), set(), 0
+
+        def key(s):
+            return (s.p[1 - me].hero.hp, s.p[1 - me].hero.armor, s.p[me].mana, s.p[me].power_used, tuple(sorted((c.name, c.cost) for c in s.p[me].hand)),
+                    tuple((u.card.name, u.atk, u.hp, u.attacks, u.cooldown) for p in s.p for u in [p.hero] + p.board), len(s.pending))
+
+        def order(s, a):
+            """상대 영웅에 닿는 수부터."""
+            face = (1 - me, -1)
+            if a[0] == "attack":
+                return 1 if a[2] == -1 else 5
+            if a[0] == "play":
+                t = a[3]
+                if t and (t == face or len(t) > 1 and t[1] == face):
+                    return 0
+                return 4 if t else 3
+            return 0 if a[-1] == face else 2
+
+        def sure(path):
+            """다른 상대 손패, 덱 순서, 운에서도 늘 이기는지."""
+            for k in range(12):
+                s = clone(g, me)
+                random.seed(k * 7919 + 1)
+                for a in path:
+                    if s.over():
+                        break
+                    if a not in s.legal_actions():
+                        return False
+                    s.step(a)
+                if not s.over() or result(s, me) != 1:
+                    return False
+            return True
+
+        def dive(s, path, limit):
+            nonlocal tries
+            if time.time() > end or tries > 6:
+                return None
+            acts = [a for a in options(s) if a[0] != "end"]
+            for a in sorted(acts, key=lambda a: order(s, a)):
+                if time.time() > end:
+                    return None
+                n = clone(s, me, False)
+                n.step(a)
+                if n.over():
+                    if result(n, me) == 1:
+                        if sure(path + [a]):
+                            return path + [a]
+                        tries += 1
+                    continue
+                if n.turn != me or limit <= 1:
+                    continue
+                k = (key(n), limit)
+                if k in seen:
+                    continue
+                seen.add(k)
+                found = dive(n, path + [a], limit - 1)
+                if found:
+                    return found
+            return None
+        for limit in range(1, 11):          # 짧은 순서부터
+            seen.clear()
+            found = dive(base, [], limit)
+            if found or time.time() > end:
+                return found
+        return None
+    finally:
+        random.setstate(state)
+
+
+def think(g, seconds, stats, net=None):
+    """추천수 계산. 먼저 이번 턴 확정 킬을 찾고, 없으면 신경망(없으면 무작위 대전)으로 승률을 잰다."""
+    if not stats:
+        KILL[:] = lethal(g) or []
+        if KILL:
+            stats[KILL[0]] = [SURE, SURE]
+    if KILL and KILL[0] in stats:
+        time.sleep(seconds)
+        return None
+    return net_think(g, seconds, stats, net) if net else random_think(g, seconds, stats)
+
+
+def score(v):
+    """수를 비교하는 값: 평균 승률에서, 적게 읽은 만큼 조금 깎는다."""
+    return v[0] / v[1] - .1 / math.sqrt(v[1])
+
+
+DEPTH = 2                            # 턴이 몇 번 넘어갈 때까지 읽을지
+WIDTH = 12                           # 깊이 읽을 후보 수
+
+
+def net_think(g, seconds, stats, net, rounds=None, depth=None):
+    """모든 수를 같은 조건(같은 상대 손패, 같은 덱 순서, 같은 운)에서 읽어 비교한다. 뒤처지는 수는 점차 덜 읽는다.
+    rounds를 주면 시간 대신 바퀴 수로 끝낸다."""
+    depth, lap = depth or DEPTH, 0
+    me, end, state = g.turn, time.time() + seconds, random.getstate()
+    acts = [a for a in options(g) if not useless_coin(g, a)]
+    if tidy(g):                         # 공짜로 때리거나 능력을 쓸 수 있는데 그냥 끝내는 수는 후보가 아니다
+        acts = [a for a in acts if a[0] != "end"]
+    first = not stats
+    keep = sorted(stats, key=lambda a: -score(stats[a]))[:WIDTH] if stats else acts
+    while first or (lap < rounds if rounds else time.time() < end):
+        random.setstate(state)
+        base, seed = clone(g, me), random.getrandbits(32)
+        state = random.getstate()
+        if first:
+            for a, v in zip(acts, values(net, g, me, acts, base, seed)):
+                stats[a] = [2 * v, 2]
+            first = False
+            keep = sorted(acts, key=lambda a: -stats[a][0])[:WIDTH]      # 신경망이 보기에 가망 없는 수는 읽지 않는다
+            continue
+        best = max(v[0] / v[1] for v in stats.values())
+        n = max(v[1] for v in stats.values())
+        lap += 1
+        live = [a for a in keep if stats[a][0] / stats[a][1] > best - .5 / math.sqrt(n)]
+        for a in live:                      # 한 바퀴는 끝까지 돌아야 공평하다
+            random.seed(seed)
+            s = clone(base, me, False)
+            s.step(a)
+            swaps = int(s.turn != me)       # '턴 종료'도 다른 수와 같은 시점까지만 읽는다
+            for _ in range(40):
+                if s.over() or swaps == depth:
+                    break
+                turn = s.turn
+                s.step(choose(net, s))
+                swaps += s.turn != turn
+            r = result(s, me) if s.over() else blend(s, me, float(net.value([features(s, me)])[0]), net)
+            stats[a][0], stats[a][1] = stats[a][0] + r - open_(min(1, max(0, r))) * early(g, me, a, net.hold), stats[a][1] + 1
+    random.setstate(state)
+
+
+def random_think(g, seconds, stats):
+    """첫 수마다 여러 번 끝까지 둬 보고 [승리 점수, 횟수]를 모은다."""
+    me, end = g.turn, time.time() + seconds
+    acts = [a for a in g.legal_actions() if not useless_coin(g, a)]
+    if tidy(g):
+        acts = [a for a in acts if a[0] != "end"]
+    while time.time() < end:
+        total = sum(v[1] for v in stats.values()) + 1
+        a = max(acts, key=lambda a: 9 if a not in stats else
+                stats[a][0] / stats[a][1] + 0.8 * math.sqrt(math.log(total) / stats[a][1]))
+        s = clone(g, me)
+        s.step(a)
+        for _ in range(300):
+            if s.over():
+                break
+            moves = s.legal_actions()
+            s.step(random.choice(moves[1:] or moves))
+        mine, foe = s.p[me].hero.hp, s.p[1 - me].hero.hp
+        r = 1.0 if foe <= 0 < mine else 0.0 if mine <= 0 < foe else 0.5
+        v = stats.setdefault(a, [0, 0])
+        v[0], v[1] = v[0] + r, v[1] + 1
+
+
+# ---- 국면을 숫자로 ----
+VERSION = 4                         # 숫자로 바꾸는 방법이 달라지면 올린다
+CARDS = {n: i for i, n in enumerate(sorted(h.CARD_OF))}
+SPARE = 64                          # 토큰 등 표에 없는 카드가 나눠 쓰는 칸
+ZONE = len(CARDS) + SPARE
+CLASSES = list(h.CLASS_KO)
+SIDE, HEAD = 40, 160                # 한쪽 숫자 칸, 카드 앞에 오는 숫자 칸 전체
+SIZE = HEAD + 4 * ZONE              # 내 손, 내 덱, 내 전장, 상대 전장
+TABLE = zlib.crc32((f"{VERSION}\n" + "\n".join(CARDS)).encode())        # 카드 표가 바뀌었는지 확인하는 값
+
+
+COSTS = {n: c.cost for n, c in h.CARD_OF.items()}
+FRESH = range(122, 131)              # 3판에서 새로 생긴 칸
+
+
+def slot(name):
+    i = CARDS.get(name)
+    return i if i is not None else len(CARDS) + sum(map(ord, name)) % SPARE
+
+
+_SLOTS = {}
+
+
+def _slots(cards, base):
+    out = []
+    for c in cards:
+        i = _SLOTS.get(c.name)
+        if i is None:
+            i = _SLOTS[c.name] = slot(c.name)
+        out.append(base + i)
+    return out
+
+
+def features(g, me):
+    """me가 볼 수 있는 것만으로 만든 (칸 번호들, 값들). 상대 손패 내용은 넣지 않는다."""
+    row, turn = [0.0] * HEAD, g.turn
+    for side in (0, 1):
+        o = me if side == 0 else 1 - me
+        p, foe, b = g.p[o], g.p[1 - o], side * SIDE
+        w, hero = p.weapon, p.hero
+        atk = hp = taunts = taunt_hp = shields = frozen = asleep = ready = 0
+        locs = loc_hp = loc_ready = 0
+        for u in p.board:
+            if u.card.kind == "location":
+                locs, loc_hp, loc_ready = locs + 1, loc_hp + u.hp, loc_ready + (not u.cooldown)
+            elif u.dormant:
+                asleep += 1
+            else:
+                keys = u.keys
+                atk, hp = atk + u.atk, hp + u.hp
+                if "taunt" in keys:
+                    taunts, taunt_hp = taunts + 1, taunt_hp + u.hp
+                shields += "shield" in keys
+                frozen += bool(u.frozen)
+                if not u.new and not u.attacks:
+                    ready += u.atk
+        mine, quest = turn == o, p.quest
+        row[b:b + 31] = [
+            hero.hp / 30, hero.armor / 15, hero.hp <= 10, hero.hp <= 5, p.mana / 10 * mine, p.max_mana / 10, len(p.locked) / 3 if p.locked else 0,
+            w.atk / 5 if w else 0, w.hp / 3 if w else 0, len(p.hand) / 10, len(p.deck) / 30, p.fatigue / 5, len(p.board) / 7,
+            atk / 15, hp / 20, taunts / 3, taunt_hp / 10, shields / 3, frozen / 3, asleep / 3, ready / 15, p.power_used and mine, hero.atk / 5, len(p.secrets) / 2,
+            p.imbue / 5, p.corpses / 10, p.heralds / 5, (len(p.later) + len(p.rituals)) / 3, len(p.trials) / 3,
+            sum(quest.values()) / 10 if quest and all(isinstance(v, (int, float)) for v in quest.values()) else 0,
+            min(1.5, (atk + (w.atk if w else 0)) / max(1, foe.hero.hp + foe.hero.armor))]
+        row[80 + side * 12 + (CLASSES.index(p.cls) if p.cls in CLASSES else 11)] = 1
+        row[125 + 3 * side], row[126 + 3 * side], row[127 + 3 * side] = locs / 2, loc_hp / 4, loc_ready / 2
+    p = g.p[me]
+    row[104], row[105], row[106], row[107] = turn == me, len(g.pending) / 3, p.turns / 10, 1
+    top, saved, soon = p.max_mana + 1, 0, 0
+    for c in p.hand:                    # 손패: 비용 분포, 할인, 곧 낼 수 있는 카드
+        cost = c.cost
+        row[108 + (cost if 0 <= cost <= 10 else 0 if cost < 0 else 10)] += .5
+        if c.kind == "minion":
+            row[119] += .2
+        elif c.kind == "spell":
+            row[120] += .2
+        if cost <= top:
+            row[121] += .2
+        saved += max(0, COSTS.get(c.name, cost) - cost)
+        soon += min(5, max(0, c.cost_fn(g, me) if c.cost_fn else cost)) <= top
+    row[122], row[123], row[124] = saved / 10, len(p.burned) / 5, soon / 10
+    idx = [i for i, v in enumerate(row) if v]
+    val = [float(row[i]) for i in idx]
+    more = _slots(p.hand, HEAD) + _slots(p.deck, HEAD + ZONE) + _slots([u.card for u in p.board], HEAD + 2 * ZONE) + _slots([u.card for u in g.p[1 - me].board], HEAD + 3 * ZONE)
+    return idx + more, val + [1.0] * len(more)
+
+
+class Net:
+    """입력 → 128 → 32 → 승률. 일반 PC로도 빠르게 돌도록 작게 만들었다."""
+    edge = hold = hoard = None                  # 비교 실험용. None이면 EDGE와 HOLD를 쓴다
+
+    def __init__(self, seed=0):
+        r = np.random.default_rng(seed)
+        self.w = [r.normal(0, .1, (SIZE, 128)), np.zeros(128), r.normal(0, .12, (128, 32)), np.zeros(32), r.normal(0, .1, 32), np.zeros(1)]
+        self.w[0][HEAD:] = r.normal(0, .01, (SIZE - HEAD, 128))
+        self.w = [x.astype(np.float32) for x in self.w]
+        self.gen = self.games = 0
+        self.era = VERSION
+
+    def value(self, rows):
+        """국면 여러 개의 승률(0~1)."""
+        if not rows:
+            return []
+        if isinstance(rows[0][0], list):
+            idx, val = np.array(list(chain.from_iterable(r[0] for r in rows)), np.int32), np.array(list(chain.from_iterable(r[1] for r in rows)), np.float32)
+        else:
+            idx, val = np.concatenate([r[0] for r in rows]).astype(np.int32), np.concatenate([r[1] for r in rows]).astype(np.float32)
+        starts = np.cumsum([0] + [len(r[0]) for r in rows[:-1]])
+        a = np.maximum(np.add.reduceat(self.w[0][idx] * val[:, None], starts, axis=0) + self.w[1], 0)
+        b = np.maximum(a @ self.w[2] + self.w[3], 0)
+        return 1 / (1 + np.exp(-(b @ self.w[4] + self.w[5][0])))
+
+    def save(self, path):
+        tmp = pathlib.Path(str(path) + ".tmp")
+        with open(tmp, "wb") as f:
+            np.savez_compressed(f, *[x.astype(np.float16) if x.ndim == 2 else x for x in self.w], info=np.array([VERSION, self.gen, self.games]),
+                                cards=np.array("\n".join(CARDS)))
+        tmp.replace(path)
+
+    @staticmethod
+    def load(path):
+        """읽을 수 없으면 None. 카드가 추가되었으면 배운 카드의 칸만 새 자리로 옮긴다."""
+        if np is None:
+            return None
+        try:
+            with np.load(path) as d:
+                info = d["info"]
+                if info[0] not in (2, 3, VERSION):
+                    return None
+                net = Net.__new__(Net)
+                net.w = [d[f"arr_{i}"].astype(np.float32) for i in range(6)]
+                net.gen, net.games, net.era = int(info[1]), int(info[2]), int(info[0])      # era: 4부터 수읽기로 배운 것
+                if info[0] == 2:                # 예전 신경망: 새 칸은 0에서 시작
+                    net.w[0][list(FRESH)] = 0
+                names = str(d["cards"]).split("\n")
+                if names != list(CARDS):
+                    old, wide = net.w[0], len(names) + SPARE
+                    net.w[0] = np.zeros((SIZE, 128), np.float32)
+                    net.w[0][:HEAD] = old[:HEAD]
+                    a, b = np.array([(i, CARDS[n]) for i, n in enumerate(names) if n in CARDS]).T
+                    for z in range(4):
+                        net.w[0][HEAD + z * ZONE + b] = old[HEAD + z * wide + a]
+                return net
+        except (OSError, ValueError, KeyError, EOFError):
+            return None
+
+
+def best_net():
+    """D드라이브에서 학습한 것과 함께 받은 것 중 새 방식으로 더 많이 학습한 신경망."""
+    nets = [n for n in (Net.load(data_dir() / "net.npz"), Net.load(HERE / "hs_net.npz")) if n]
+    return max(nets, key=lambda n: (n.era, n.games)) if nets else None
+
+
+EDGE = .04                          # 승률이 같거나 이미 기운 판에서도 더 나은 쪽을 고르게 하는 몫
+HOLD = .03                          # 추가 효과가 아직 안 터지는 카드를 미리 내는 데 매기는 벌점
+
+
+def edge(g, me):
+    """전장과 생명력의 우열(0~1). 승률이 모두 0%나 100%로 같아 보여도 이 값은 다르다."""
+    v = 0
+    for o, p in enumerate(g.p):
+        n = .5 * min(30, max(0, p.hero.hp) + p.hero.armor) + .8 * len(p.hand)
+        for u in p.board:
+            if u.card.kind != "location":
+                n += (u.atk + u.hp) * (.5 if u.dormant else 1)
+        v += n if o == me else -n
+    return 1 / (1 + math.exp(-v / 15))
+
+
+LATER = {"악령숲 나무정령": .1, "무리감시자": .1, "꿈의 메리스라": .1}      # 기다리면 훨씬 좋아지는 카드는 더 아낀다
+HOARD = .15                         # 손패가 많을수록 좋은 덱에서 손패 10장의 값
+HANDY = {"창살에 갇힌 두개골": 6, "고독의 봉우리": 6, "보이지 않는 아틀라스": 0}      # 손패 수를 세는 카드: 이만큼은 모으고 낸다
+
+
+def stash(g, me, k=None):
+    """손패를 모아야 하는 덱이면 남긴 손패만큼 덤을 준다."""
+    p, k = g.p[me], HOARD if k is None else k
+    if not k or not any(c.name in HANDY for c in chain(p.hand, p.deck)):
+        return 0
+    return k * min(9, len(p.hand)) / 10
+
+
+def open_(v):
+    """아직 승부가 열려 있는 정도(0~1). 이미 기운 판에서는 카드를 아끼는 셈을 하지 않는다."""
+    return 4 * v * (1 - v)
+
+
+def blend(g, me, v, net):
+    """승률에 우열을 조금 섞는다. 끝난 판은 그대로 둔다."""
+    k = EDGE if net.edge is None else net.edge
+    return (1 - k) * v + k * edge(g, me) + open_(v) * stash(g, me, net.hoard)
+
+
+def shown(g, v):
+    """화면에 보여 줄 승률. 초반일수록 확신이 실제보다 크므로 가운데로 당긴다. 100%는 확정 킬일 때만."""
+    v = min(.995, max(.005, v))
+    k = .7 if g.p[g.turn].turns <= 6 else .85
+    return 1 / (1 + (1 / v - 1) ** k)
+
+
+def early(g, me, a, k=None):
+    """조건이 안 된 카드를 미리 내는 수인지. 이미 기운 판에서는 따지지 않는다."""
+    c = g.p[me].hand[a[1]] if a[0] == "play" else None
+    if c and len(g.p[me].hand) <= HANDY.get(c.name, 0):
+        return HOLD if k is None else k
+    r = c and h.ready(g, me, c)
+    if not r or r[0]:
+        return 0
+    return max(HOLD, LATER.get(c.name, 0)) if k is None else k
+
+
+def result(g, me):
+    a, b = g.p[me].hero.hp, g.p[1 - me].hero.hp
+    return 1.0 if b <= 0 < a else 0.0 if a <= 0 < b else 0.5
+
+
+def options(g):
+    """같은 카드·같은 대상인 수는 하나만 남긴다."""
+    seen, out, hand = set(), [], g.p[g.turn].hand
+    for a in g.legal_actions():
+        key = (id(hand[a[1]]), a[1] in (0, len(hand) - 1)) + a[2:] if a[0] == "play" else a     # 손 끝(추방)은 따로 센다
+        if key not in seen:
+            seen.add(key)
+            out.append(a)
+    return out
+
+
+def free_hit(g):
+    """손해 없이 상대 영웅을 때릴 수 있는 공격. 턴을 끝내기 전에 남아 있으면 반드시 한다."""
+    me = g.p[g.turn]
+    for a in g.legal_actions():
+        if a[0] == "attack" and a[2] == -1:
+            u = me.hero if a[1] < 0 else me.board[a[1]]
+            if "stealth" not in u.keys and not (a[1] < 0 and me.weapon):
+                return a
+    return None
+
+
+def tidy(g):
+    """턴을 끝내기 전에 남아 있으면 손해 없이 이득인 행동: 상대 영웅 때리기, 남은 마나로 영웅 능력 쓰기."""
+    a = free_hit(g)
+    if a:
+        return a
+    p = g.p[g.turn]
+    if p.imbue or p.star or p.sulf or p.mypower or p.zee or p.mug:
+        return None
+    if p.cls in ("dh", "druid", "warrior", "hunter", "dk", "paladin"):
+        if p.cls in ("dk", "paladin") and len(p.board) >= 7:
+            return None
+        want = ("power", None)
+    elif p.cls == "mage":
+        want = ("power", (1 - g.turn, -1))
+    else:
+        return None
+    return want if want in g.legal_actions() else None
+
+
+def finish(s, me):
+    """지금 턴을 끝냈다고 치고(남은 공짜 공격은 하고) 상대에게 넘어간 국면."""
+    for _ in range(9):
+        if s.over() or s.pending or s.turn != me:
+            break
+        s.step(tidy(s) or ("end",))
+    return s
+
+
+def values(net, g, me, acts, base=None, seed=None):
+    """수마다의 승률. 모두 '턴을 넘긴 시점'에서 비교하고, 카드를 더 쓸 수 있는 중간 국면이 더 좋으면 그 값을 쓴다."""
+    vals, rows, where, sides, k = [0.0] * len(acts), [], [], [], EDGE if net.edge is None else net.edge
+    for i, a in enumerate(acts):
+        s = clone(base or g, me, base is None)
+        if seed is not None:
+            random.seed(seed)
+        s.step(a)
+        for last in (False, True):
+            if s.over():
+                vals[i] = max(vals[i], result(s, me))
+                break
+            if s.turn != me or s.pending or last:
+                rows.append(features(s, me))
+                where.append(i)
+                sides.append((k and edge(s, me), stash(s, me, net.hoard)))
+                if s.turn != me or s.pending:
+                    break
+            else:
+                rows.append(features(s, me))
+                where.append(i)
+                sides.append((k and edge(s, me), stash(s, me, net.hoard)))
+                if a[0] == "play" and s.p[me].board[a[2]:a[2] + 1] and s.p[me].board[a[2]].is_loc:
+                    # 장소는 바로 쓸 수 있으니 쓴 뒤의 국면도 본다
+                    uses = [b for b in s.legal_actions() if b[0] == "use" and b[1] == a[2]]
+                    if uses:
+                        n = clone(s, me, False)
+                        n.step(random.choice(uses))
+                        if not n.over() and not n.pending:
+                            finish(n, me)
+                        if not n.over():
+                            rows.append(features(n, me))
+                            where.append(i)
+                            sides.append((k and edge(n, me), stash(n, me, net.hoard)))
+                finish(s, me)
+    for i, v, e in zip(where, net.value(rows), sides):
+        vals[i] = max(vals[i], (1 - k) * float(v) + k * e[0] + open_(float(v)) * e[1])
+    return [v - open_(min(1, max(0, v))) * early(g, me, a, net.hold) for v, a in zip(vals, acts)]
+
+
+def choose(net, g, heat=0.0, acts=None, liked=()):
+    """신경망이 가장 좋게 보는 수. heat가 크면 비슷한 수도 섞어 둔다."""
+    me, acts = g.turn, acts or options(g)
+    if len(acts) == 1:
+        return acts[0]
+    vals = values(net, g, me, acts)
+    if liked:                           # 학습용: 이번 판에 써 보기로 한 카드에 덤을 준다
+        p = g.p[me]
+        for i, a in enumerate(acts):
+            if a[0] == "play" and p.hand[a[1]].name in liked or a[0] == "use" and p.board[a[1]].card.name in liked:
+                vals[i] += .12
+    top = max(vals)
+    a = random.choices(acts, [math.exp((v - top) / heat) for v in vals])[0] if heat else acts[vals.index(top)]
+    return tidy(g) or a if a[0] == "end" else a
+
+
+# ---- 화면과 따로 도는 계산 ----
+def _worker(inbox, outbox):
+    """기록을 받아 같은 판을 만들고, 새 요청이 올 때까지 계속 읽는다."""
+    net, g, key, done, job, stats, sent, end = best_net(), None, None, 0, None, {}, 0, 0
+    parent = multiprocessing.parent_process()
+    while True:
+        try:
+            wait = None if job is None else 0
+            msg = inbox.get(timeout=5) if wait is None else inbox.get_nowait()
+        except queue.Empty:
+            msg = "none"
+            if parent and not parent.is_alive():
+                return
+        if msg is None:
+            return
+        if msg == "stop":
+            job = None
+            continue
+        if msg != "none":
+            job, decks, seed, mull, moves, end = msg
+            new = (repr(decks), seed, repr(mull))
+            same = key == new and len(moves) >= done and moves[:done] == past
+            try:
+                if not same:
+                    g, key, done = h.start_game(decks, seed), new, 0
+                    h.seeded_begin(g, mull[0], mull[1], seed)
+                for a, k in moves[done:]:
+                    h.seeded_step(g, a, k)
+                past, done = moves, len(moves)
+            except Exception:               # 재현하지 못하면 다음 요청을 기다린다
+                key, job = None, None
+                continue
+            stats, sent = {}, 0
+        if job is None:
+            continue
+        if time.time() > end or g.over():
+            outbox.put((job, stats, list(KILL)))
+            job = None
+            continue
+        try:
+            think(g, .06, stats, net)
+        except Exception:
+            job = None
+            continue
+        if time.time() - sent > .12:
+            outbox.put((job, stats, list(KILL)))
+            sent = time.time()
+
+
+class Brain:
+    """계산 프로세스 두 개. 화면은 결과만 받아 가므로 멈추지 않는다."""
+    def __init__(self, n=None):
+        ctx = multiprocessing.get_context("spawn")
+        n = n or max(1, min(2, (os.cpu_count() or 2) - 1))
+        self.id, self.links, self.last, self.kill = 0, [], {}, []
+        for _ in range(n):
+            a, b = ctx.Queue(), ctx.Queue()
+            p = ctx.Process(target=_worker, args=(a, b), daemon=True)
+            p.start()
+            self.links.append((p, a, b))
+
+    def ask(self, source, n, seconds=12):
+        self.id += 1
+        self.last, self.kill = {}, []
+        moves = [(m[0], m[1]) for m in source["moves"][:n]]
+        for _, a, _ in self.links:
+            a.put((self.id, source["decks"], source["seed"], source["mull"], moves, time.time() + seconds))
+
+    def stop(self):
+        for _, a, _ in self.links:
+            a.put("stop")
+
+    def stats(self):
+        """지금 요청에 대해 모인 {행동: [승점, 횟수]}."""
+        for k, (_, _, b) in enumerate(self.links):
+            try:
+                while True:
+                    job, stats, kill = b.get_nowait()
+                    if job == self.id:
+                        self.last[k] = stats
+                        self.kill = kill or self.kill
+            except queue.Empty:
+                pass
+        out = {}
+        for part in self.last.values():
+            for a, (w, n) in part.items():
+                v = out.setdefault(a, [0, 0])
+                v[0], v[1] = v[0] + w, v[1] + n
+        return out
+
+    def close(self):
+        for p, a, _ in self.links:
+            a.put(None)
+        for p, _, _ in self.links:
+            p.join(.5)
+            if p.is_alive():
+                p.terminate()

@@ -1,0 +1,19 @@
+"""브라우저용 신경망: 계산은 자바스크립트가 하고, 메모리 주소만 넘긴다."""
+from array import array
+from itertools import chain
+import js_net
+
+
+class WebNet:
+    gen = games = era = 0
+    edge = hold = hoard = None
+
+    def value(self, rows):
+        if not rows:
+            return []
+        idx = array("i", chain.from_iterable(r[0] for r in rows))
+        val = array("f", chain.from_iterable(r[1] for r in rows))
+        n = array("i", (len(r[0]) for r in rows))
+        out = array("f", bytes(4 * len(rows)))
+        js_net.run(idx.buffer_info()[0], val.buffer_info()[0], n.buffer_info()[0], out.buffer_info()[0], len(rows))
+        return out

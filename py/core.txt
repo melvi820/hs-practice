@@ -1,0 +1,270 @@
+"""웹 버전: 화면(자바스크립트)이 부르는 함수들. 규칙은 hs_engine, 계산은 hs_ai를 그대로 쓴다."""
+import json
+import random
+import time
+
+import hs_ai
+import hs_data
+import hs_engine as h
+import js_net
+from helpers import *
+from hs_ai import clone
+from netpy import WebNet
+
+js_net.init(hs_ai.SIZE)
+net = WebNet()
+S = Screen()
+S.g = None
+log = []
+
+
+def decks():
+    out = []
+    for name, (cls, rows) in h.DECKS.items():
+        out.append({"name": name, "cls": cls, "ko": NAMES.get(cls, cls), "rows": rows})
+    return {"decks": out, "colors": CLASS_COLOR, "names": NAMES}
+
+
+def deck_cards(rows):
+    return [{"name": n, "n": k, "cost": h.CARD_OF[n].cost if n in h.CARD_OF else "?", "info": explain(h.CARD_OF[n]) if n in h.CARD_OF else "아직 없는 카드"} for n, k in rows]
+
+
+def read(code):
+    try:
+        got = h.read_code(code)
+        cls, rows = got[0], got[1]
+    except Exception:
+        return {"error": "덱 코드를 읽지 못했어요. 게임에서 복사한 코드를 그대로 붙여 주세요."}
+    bad = missing(rows)
+    if bad:
+        return {"error": "아직 지원하지 않는 카드가 있어요: " + ", ".join(bad[:5])}
+    return {"cls": cls, "ko": NAMES.get(cls, cls), "rows": rows}
+
+
+def _pairs(d):
+    return [(c, [(n, k) for n, k in rows]) for c, rows in d]
+
+
+def new(deck, seed=None):
+    S.src = {"decks": deck, "seed": random.getrandbits(32) if seed is None else seed, "mull": None, "moves": []}
+    S.g = h.start_game(_pairs(deck), S.src["seed"])
+    log[:] = []
+    return view()
+
+
+def mulligan(picked):
+    g = S.g
+    S.src["mull"] = [sorted(picked), [i for i, c in enumerate(g.p[1].hand) if c.cost >= 4]]
+    h.seeded_begin(g, *S.src["mull"], S.src["seed"])
+    log.append("── 내 턴 ──" if g.turn == 0 else "── 상대 턴 ──")
+    return view()
+
+
+def restore(src):
+    """새로고침해도 이어서 하기: 기록을 처음부터 다시 둔다."""
+    new(src["decks"], src["seed"])
+    if src["mull"] is not None:
+        S.src["mull"] = src["mull"]
+        h.seeded_begin(S.g, *src["mull"], src["seed"])
+        for a, k in src["moves"]:
+            _step(tuples(a), k)
+    return view()
+
+
+def _step(a, seed):
+    g, who = S.g, S.g.turn
+    before = {id(u): (u, u.hp + u.armor, (o, i - 1)) for o, p in enumerate(g.p) for i, u in enumerate([p.hero] + p.board)}
+    line = "발견 선택" if who and a[0] == "pick" else describe(g, a)
+    log.append(("▶ 나: " if who == 0 else "◀ 상대: ") + line)
+    shown = None
+    if who and a[0] == "play":
+        shown = card_view(g, 1, g.p[1].hand[a[1]], a[1])
+    h.seeded_step(g, a, seed)
+    S.src["moves"].append([a, seed])
+    after = {id(u): (u.hp + u.armor, (o, i - 1)) for o, p in enumerate(g.p) for i, u in enumerate([p.hero] + p.board)}
+    fx = []
+    for key, (u, hp, at) in before.items():
+        if key not in after:
+            if not u.is_loc:
+                log.append(f"  ✖ {u.card.name} 죽음")
+                fx.append({"dead": 1, "at": at, "d": 0})
+        elif after[key][0] != hp:
+            d = after[key][0] - hp
+            log.append(f"  {'영웅' if u.card.kind == 'hero' else u.card.name} {d:+d}")
+            fx.append({"dead": 0, "at": after[key][1], "d": d})
+    if a[0] == "end":
+        log.append("── 내 턴 ──" if g.turn == 0 else "── 상대 턴 ──")
+    return {"text": line, "who": who, "fx": fx, "card": shown, "a": a}
+
+
+def act(a):
+    a = tuples(a)
+    if a not in S.g.legal_actions():
+        return {"view": view(), "ev": None}
+    ev = _step(a, random.getrandbits(32))
+    return {"ev": ev, "view": view()}
+
+
+def first_legal():
+    acts = S.g.legal_actions()
+    return acts[0] if len(acts) == 1 else None
+
+
+def races_of(card):
+    r = h._races(card) if card.kind == "minion" else ()
+    return "모두" if len(r) > 9 else (sorted(r)[0] if r else "")
+
+
+def card_view(g, o, c, i):
+    base = BASE.get(c.name, c)
+    cost = g.cost(c) if o == g.turn else c.cost
+    text = hs_data.INFO.get(c.name, ("", ""))[1] or h.TEXT.get(c.name, "")
+    text = text.replace(":&", ":")
+    tags = []
+    for key in c.keys:
+        if key.startswith("trail:"):
+            tags.append(TRAILS[key[6:]][0])
+        elif key.startswith("burn:"):
+            tags.append(f"{key[5:]}턴 뒤 탐")
+        elif key.startswith("bound:") and any(str(u.order) == key[6:] for u in g.p[o].board):
+            tags.append("오리사우루스에 묶임")
+        elif key.startswith("gift:"):
+            tags.append("어둠의 선물")
+        elif key.startswith("seal:"):
+            tags.append("잠김")
+    live = live_text(g, o, c)
+    return {"name": title_of(c), "cost": cost, "dc": cost - base.cost, "kind": c.kind, "atk": c.atk, "hp": c.hp, "ua": c.atk > base.atk, "uh": c.hp > base.hp,
+            "text": text, "school": hs_data.SCHOOLS.get(c.name, "") if c.kind == "spell" else "", "race": races_of(c), "tags": tags, "live": live,
+            "info": explain(c) + (f"\n▶ {live}" if live else ""), "swap": "교환" if "trade" in c.keys else "준비" if "prepare" in c.keys and "prepared" not in c.keys else ""}
+
+
+def unit_view(g, o, u):
+    k = u.keys
+    atk = 0 if u.is_loc else g.attack_value(o, u)
+    tags = [n for n, v in (("환생", "reborn"), ("흡혈", "lifesteal"), ("질풍", "windfury"), ("독성", "poisonous")) if v in k]
+    if u.dormant:
+        tags = ["휴면" + (f" {u.sleep}턴" if 0 < u.sleep < 50 else "")]
+    if u.frozen:
+        tags.append("빙결")
+    return {"name": title_of(u.card), "atk": atk, "hp": u.hp, "loc": u.is_loc, "up": atk > u.card.atk, "hurt": u.hp < u.max_hp, "big": u.max_hp > u.card.hp,
+            "taunt": "taunt" in k, "shield": "shield" in k, "stealth": "stealth" in k, "dormant": bool(u.dormant), "frozen": bool(u.frozen), "tags": tags,
+            "race": races_of(u.card), "info": explain(u.card)}
+
+
+def side(g, o):
+    p = g.p[o]
+    cid, n = power_id(p)
+    title, _, body = POWER_TEXT[cid].format(n=n).partition("\n")
+    bits = []
+    if p.secrets:
+        bits.append(f"비밀 {len(p.secrets)}" if o else "비밀: " + ", ".join(p.secrets))
+    if p.owed:
+        bits.append(f"과부하 {p.owed}")
+    if p.locked:
+        bits.append(f"잠긴 마나 {len(p.locked) if hasattr(p.locked, '__len__') else p.locked}")
+    if p.corpses and p.cls == "dk":
+        bits.append(f"시체 {p.corpses}")
+    if p.immune:
+        bits.append("면역")
+    if p.passive:
+        bits.append("지속: " + p.passive[0].name)
+    if p.zee:
+        bits.append("다음 하수인 전투의 함성 2번!" if p.zee_count % 5 == 4 else f"지의 힘 {p.zee_count % 5}/5")
+    quests = []
+    if p.quest is not None:
+        quests.append({"text": "퀘스트 " + " · ".join(f"{n} {p.quest[k]}/6" if k in p.quest else f"{n} 완료" for k, n in (("holy", "신성"), ("shadow", "암흑"))), "info": explain(h.QUEST)})
+    for name, v in p.quests:
+        now, need = h.quest_state(name, v)
+        quests.append({"text": f"퀘스트 {name} {now}/{need}", "info": explain(h.CARD_OF[name])})
+    w = p.weapon
+    return {"hp": p.hero.hp, "hurt": p.hero.hp < p.hero.max_hp, "armor": p.hero.armor, "atk": g.attack_value(o, p.hero), "cls": p.cls, "ko": NAMES.get(p.cls, ""),
+            "color": CLASS_COLOR.get(p.cls, "#ddd"), "frozen": bool(p.hero.frozen), "mana": p.mana, "max": p.max_mana, "hand": len(p.hand), "deck": len(p.deck), "bits": bits, "quests": quests,
+            "weapon": {"name": w.card.name, "atk": w.atk, "hp": w.hp, "info": explain(w.card)} if w else None,
+            "power": {"name": title, "info": title + "\n" + body, "used": bool(p.power_used), "imbue": p.imbue, "passive": bool(p.zee or p.mug),
+                      "cost": g.power_cost() if o == g.turn else 2, "second": bool(p.second)},
+            "board": [unit_view(g, o, u) for u in p.board]}
+
+
+def view():
+    g = S.g
+    mull = S.src["mull"] is None
+    legal = [] if mull or g.turn or g.over() else g.legal_actions()
+    hand = [card_view(g, 0, c, i) for i, c in enumerate(g.p[0].hand)]
+    for i, c in enumerate(hand):
+        card = g.p[0].hand[i]
+        c["glow"] = any(a[0] == "play" and a[1] == i for a in legal)
+        c["ready"] = bool(c["glow"] and S.met(card))
+        c["why"] = "" if mull or g.turn or c["glow"] or g.over() else S.why_not(("hand", i))
+    info = {}
+    for a in legal:
+        ch = a[2] if a[0] == "cthun" else a[3] if a[0] == "play" else None
+        if a[0] == "pick":
+            info[f"pick:{a[1]}"] = choice_info(g, a)
+        elif ch and isinstance(ch[0], str) and f"{a[0]}:{a[1]}:{ch[0]}" not in info:
+            info[f"{a[0]}:{a[1]}:{ch[0]}"] = choice_info(g, a)
+    sides = [side(g, 0), side(g, 1)]
+    if legal:
+        for i, u in enumerate(sides[0]["board"]):
+            u["why"] = S.why_not(("unit", 0, i))
+        sides[0]["power"]["why"] = S.why_not(("power",))
+    over = g.over() if not mull else False
+    a, b = g.p[0].hero.hp, g.p[1].hero.hp
+    return {"mull": mull, "first": g.first == 0, "turn": g.turn, "over": bool(over), "won": bool(over and a > 0 >= b), "draw": bool(over and a <= 0 and b <= 0),
+            "p": sides, "hand": hand, "legal": legal, "info": info, "log": log[-120:], "src": S.src, "only": first_legal() if not mull and g.turn and not over else None}
+
+
+# ---- 추천수와 상대 (두 번째 작업자에서 돈다) ----
+B = {"key": None, "done": 0, "g": None, "stats": {}}
+
+
+def sync(src):
+    """기록을 따라가 같은 국면을 만든다."""
+    key = json.dumps([src["decks"], src["seed"], src["mull"]], ensure_ascii=False)
+    moves = [(tuples(a), k) for a, k in src["moves"]]
+    if B["key"] != key or len(moves) < B["done"] or moves[:B["done"]] != B.get("past"):
+        B["g"], B["key"], B["done"] = h.start_game(_pairs(src["decks"]), src["seed"]), key, 0
+        h.seeded_begin(B["g"], *src["mull"], src["seed"])
+    for a, k in moves[B["done"]:]:
+        h.seeded_step(B["g"], a, k)
+    B["done"], B["past"], B["stats"] = len(moves), moves, {}
+    return len(B["g"].legal_actions())
+
+
+def think(seconds):
+    """조금 더 읽는다. 확정 킬을 찾았으면 더 읽을 필요가 없다."""
+    g, st = B["g"], B["stats"]
+    if not st:
+        hs_ai.KILL[:] = hs_ai.lethal(g) or []
+        if hs_ai.KILL:
+            st[hs_ai.KILL[0]] = [hs_ai.SURE, hs_ai.SURE]
+            return True
+    hs_ai.net_think(g, seconds, st, net)
+    return False
+
+
+def advice():
+    g, st = B["g"], B["stats"]
+    order, rows, seen = ranking(g, st), [], set()
+    for a in order:
+        text = describe(g, a)
+        if text not in seen and len(rows) < 4:
+            seen.add(text)
+            rows.append({"text": text, "rate": hs_ai.shown(g, st[a][0] / st[a][1]), "a": a})
+    kill = []
+    if hs_ai.KILL and hs_ai.KILL[0] in st:
+        s = clone(g, g.turn, False)
+        for a in hs_ai.KILL:
+            if a not in s.legal_actions():
+                break
+            kill.append(describe(s, a))
+            s.step(a)
+    return {"best": order[0] if order else None, "rows": rows, "kill": kill, "close": len(rows) > 1 and rows[0]["rate"] - rows[1]["rate"] < .03}
+
+
+def any_move():
+    acts = S.g.legal_actions()
+    return acts[-1] if acts else None
+
+
+def call(name, args):
+    return json.dumps(globals()[name](*json.loads(args)), ensure_ascii=False, default=lambda x: sorted(x) if isinstance(x, (set, frozenset)) else float(x) if hasattr(x, "__float__") else str(x))

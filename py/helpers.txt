@@ -1,0 +1,266 @@
+import re
+import hs_ai
+import hs_data
+import hs_engine as h
+
+def base_cards():
+    """비용·능력치가 바뀌었는지 비교할 원래 카드."""
+    out = {}
+    for v in list(vars(h).values()):
+        for c in (v if isinstance(v, list) else [v]):
+            if isinstance(c, h.Card):
+                out.setdefault(c.name, c)
+    return out
+
+
+BASE = base_cards()
+
+
+def ranking(g, stats):
+    # 몇 번 안 둬 본 수의 승률은 믿기 어려우므로 횟수만큼 깎아서 비교한다
+    out = sorted(stats, key=lambda a: -hs_ai.score(stats[a]))
+
+    def face(a):
+        if a[0] == "attack" and a[2] == -1:
+            me = g.p[g.turn]
+            return g.attack_value(g.turn, me.hero if a[1] < 0 else me.board[a[1]])
+        return 0
+
+    rate = lambda a: stats[a][0] / stats[a][1]
+    if out and rate(out[0]) >= 0.95:
+        out.sort(key=lambda a: -face(a))
+    if len(out) > 1 and out[0][0] == "end" and not .05 < rate(out[0]) < .95:
+        # 이미 기운 판에서 그냥 넘기면 달라지는 것이 없다. 비슷한 수가 있으면 둔다
+        near = [a for a in out[1:] if rate(a) >= rate(out[0]) - .015]
+        out = near[:1] + [a for a in out if a not in near[:1]]
+    return out
+
+
+def title_of(card):
+    """화면에 보일 이름. 왓핀의 수상한 하수인은 다른 이름을 달고 있을 수 있다."""
+    return next((k[6:] for k in card.keys if k.startswith("alias:")), card.name)
+
+
+def describe(g, a):
+    me, o = g.p[g.turn], g.turn
+
+    def name(ref):
+        return ("내 " if ref[0] == 0 else "상대 ") + g.unit(ref).card.name if ref[1] >= 0 else \
+            ("내 영웅" if ref[0] == 0 else "상대 영웅")
+
+    if a[0] == "pick":
+        c = g.pending[a[1]]
+        return ("선택: " if c.kind == "power" else "발견: ") + title_of(c)
+    if a[0] == "end":
+        return "턴 종료"
+    if a[0] == "prepare":
+        return me.hand[a[1]].name + (" 교환" if "trade" in me.hand[a[1]].keys else " 준비")
+    if a[0] == "cthun":
+        label = h.GOD_LABEL[a[2][0]]
+        return f"{me.board[a[1]].card.name} 능력: {label}" + (" → " + name(a[2][1]) if len(a[2]) > 1 and a[2][1] else "")
+    if a[0] == "play":
+        extra = ""
+        if a[3]:
+            if isinstance(a[3][0], str):
+                extra = " (" + h.GOD_LABEL.get(a[3][0], a[3][0]) + ")"
+                if len(a[3]) > 1 and a[3][1]:
+                    extra += " → " + name(a[3][1])
+            else:
+                extra = " → " + name(a[3])
+        return me.hand[a[1]].name + extra
+    if a[0] == "power2":
+        return "흡혈귀의 입맞춤 → " + name(a[1])
+    if a[0] == "power":
+        return "영웅 능력" + (" → " + name(a[1]) if a[1] else "")
+    if a[0] == "use":
+        return me.board[a[1]].card.name + " 사용"
+    who = "영웅" if a[1] < 0 else me.board[a[1]].card.name
+    return who + " 공격 → " + name((1 - o, a[2]))
+
+
+NAMES = h.CLASS_KO
+
+
+CLASS_COLOR = {"priest": "#e9e9e9", "warrior": "#d9a066", "warlock": "#b79cf0", "shaman": "#7fb2ff", "dh": "#8fe07a", "mage": "#8fdcf5",
+               "dk": "#e07a7a", "druid": "#e8a15a", "hunter": "#a9d978", "paladin": "#f0b6cf", "rogue": "#f3e27a"}
+
+
+def missing(rows):
+    """아직 효과가 없거나 엔진에 없는 카드."""
+    return [n for n, _ in rows if n not in h.CARD_OF or
+            h.CARD_OF[n].kind in ("minion", "weapon") and not h.implemented(h.CARD_OF[n])]
+
+
+def tuples(x):
+    return tuple(tuples(y) for y in x) if isinstance(x, list) else x
+
+
+PARTIAL = set()
+
+
+POWERS = {"dh": "HERO_10bp", "mage": "HERO_08bp", "dk": "HERO_11bp", "druid": "HERO_06bp", "hunter": "HERO_05bp", "paladin": "HERO_04bp",
+          "rogue": "HERO_03bp", "priest": "HERO_09bp", "warrior": "HERO_01bp", "warlock": "HERO_07bp", "shaman": "HERO_02bp", "deathwing": "CATA_190p"}
+
+
+POWER_TEXT = {"HERO_09bp": "하급 치유\n생명력을 2 회복시킵니다.", "HERO_01bp": "방어도 증가!\n방어도를 2 얻습니다.",
+              "HERO_07bp": "생명력 전환\n피해를 2 받고 카드를 뽑습니다.", "HERO_02bp": "토템 소환\n무작위 기본 토템을 소환합니다.",
+              "TLC_513hp": "등딱지의 도\n게임이 시작됐을 때 내 덱에 없던 카드를 2장 뽑습니다.", "HERO_10bp": "악마의 발톱\n이번 턴에 공격력을 +1 얻습니다.", "HERO_08bp": "화염 작렬\n피해를 1 줍니다.",
+              "HERO_11bp": "구울 돌진\n돌진하는 1/1 구울을 소환합니다. 턴이 끝날 때 죽습니다.", "HERO_06bp": "변신\n방어도 +1, 이번 턴 공격력 +1을 얻습니다.",
+              "HERO_05bp": "고정 사격\n적 영웅에게 피해를 2 줍니다.", "HERO_04bp": "병력 충원\n1/1 신병을 소환합니다.",
+              "HERO_03bp": "단검의 대가\n1/2 단검을 장착합니다.", "JAIL_800hp1": "머그의 마법\n3턴부터 매 턴 처음 내는 하수인의 비용이 2 감소합니다.",
+              "EDR_847p": "골렘의 축복\n{n}/{n} 식물 골렘을 소환합니다.", "EDR_851p": "위습의 축복\n위습 {n}마리를 소환하고 모든 적에게 피해 {n}을 나누어 줍니다.",
+              "EDR_850p": "늑대의 축복\n손에 있는 무작위 야수에게 공격력 +{n}, 비용 -{n}.",
+              "CATA_190p": "무자비\n이번 턴에 공격력을 +5 얻습니다.", "JAIL_800hp2": "지의 힘\n다섯 번째 하수인마다 전투의 함성이 두 번 발동합니다.",
+              "TLC_632t": "죽어라, 벌레 같은 놈!\n무작위 적에게 피해를 8 줍니다.", "EDR_449p": "달의 축복\n낼 수 있는 사제 하수인이나 주문을 선택해 얻습니다. 비용이 {n} 감소하지만 일시적입니다.",
+              "EDR_448p": "바람의 축복\n아군 하수인을 비용이 {n} 높은 무작위 하수인으로 변신시킵니다.", "JAIL_EVENT_101hp": "붕괴하는 별\n무작위 적에게 피해를 {n} 줍니다."}
+
+
+TRAILS = {"유령": ("유령 이어짐", "낼 때 2/1 환생 유령 소환"), "증거": ("증거 이어짐", "낼 때 상대 덱에 임프 정보통"),
+          "퓨즈": ("퓨즈 이어짐", "낼 때 무작위 적에게 피해 2"), "발자취": ("발자취 이어짐", "낼 때 은신 하수인 발견")}
+
+
+def power_id(p):
+    # 지금 영웅 능력의 카드 ID와 수치.
+    if p.star:
+        return "JAIL_EVENT_101hp", p.star
+    if p.sulf:
+        return "TLC_632t", 8
+    if p.zee:
+        return "JAIL_800hp2", 0
+    if p.mypower:
+        return "TLC_513hp", 0
+    if p.mug:
+        return "JAIL_800hp1", 0
+    imbued = {"priest": "EDR_449p", "shaman": "EDR_448p", "druid": "EDR_847p", "mage": "EDR_851p", "hunter": "EDR_850p"}
+    if p.imbue and p.cls in imbued:
+        return imbued[p.cls], p.imbue
+    return POWERS.get(p.cls, "HERO_01bp"), 0
+
+
+def live_text(g, o, card):
+    """지금 상황에 따라 달라지는 수치."""
+    p, n = g.p[o], card.name
+    if n == "그훈":
+        return f"지금 내면 생명력을 {h.ghuun_power(p)} 가져옴 (기본 6 + 먼저 낸 혈기 룬 {p.blood})"
+    if n == "밀쳐내기":
+        return f"지금 피해 {1 + p.shuffled}"
+    if n == "연꽃 골칫덩이":
+        return f"지금 {1 + p.twos}번 쏨"
+    if n == "악의적인 렌퍼럴":
+        return f"지금 {p.jailer + 1}장 가둠"
+    if n == "시간도둑 라팜":
+        left = len(set(h.RAFAAMS) - p.all_names)
+        return f"라팜 {left}종 남음" if left else "준비됨!"
+    if card.kind == "spell":                     # 주문 공격력이 더해진 실제 피해
+        up = g.bonus(o) + p.sp_next + sum(int(k[3:]) for k in card.keys if k.startswith("sp:"))
+        staff = bool(p.weapon) and p.weapon.card.name == "대지팡이 아티쉬"
+        if (up or staff) and n.split("·")[0] in hs_data.SPELL_DMG:
+            text = hs_data.INFO.get(n.split("·")[0], ("", ""))[1]
+            m = re.search(r"피해를 (\d+)|(\d+)의 피해", text)
+            if m:
+                return f"피해 {(int(m[1] or m[2]) + up) * (1 + staff)}"
+        if up and up != g.bonus(o) + p.sp_next:
+            return f"주문 공격력 +{up}"
+    if n in h.RIPE:
+        k = next((int(k[4:]) for k in card.keys if k.startswith("cnt:")), 0)
+        return f"주문을 {3 - k}번 더 시전하면 변신"
+    if n == "고서 번역가" and "read" not in card.keys:
+        return f"해독까지 {2 - h._spent(card)}턴"
+    r = h.ready(g, o, card)                     # 추가 효과까지 얼마나 쌓였는지
+    return r[1] if r else ""
+
+
+GOD_CARD = {"wrath": "크툰의 진노", "domain": "크툰의 영역", "servant": "크툰의 종복", "gaze": "크툰의 주시",
+            "y_gaze": "이샤라즈의 눈길", "y_spawn": "이샤라즈의 피조물", "y_power": "이샤라즈의 힘", "y_domain": "이샤라즈의 영역",
+            "g_brain": "요그사론의 두뇌", "g_mad": "요그사론의 광기", "g_rise": "요그사론의 승천", "g_domain": "요그사론의 영역",
+            "n_call": "느조스의 부름", "n_rule": "느조스의 지배력", "n_army": "느조스의 군대", "n_domain": "느조스의 영역"}
+
+
+def choice_info(g, a):
+    """선택지 하나를 (제목, 설명, 그림 이름)으로."""
+    if a[0] == "pick":
+        c = g.pending[a[1]]
+        base = c.name.split(" + ")[0].split("·")[0]
+        text = hs_data.INFO.get(base, ("", ""))[1] or h.TEXT.get(c.name, "")
+        if c.name in h.TEXT:
+            text = h.TEXT[c.name]
+        stat = f"  {c.atk}/{c.hp}" if (c.kind == "minion" or c.kind == "power" and c.atk + c.hp > 1) and base in hs_data.CARDS else ""
+        real = h.CARD_OF.get(base)
+        cost = f"({real.cost if c.kind == 'power' and not c.cost and not c.hp else c.cost}) " if real else ""
+        gift = next((k[5:] for k in c.keys if k.startswith("gift:")), "")
+        kind = h._races(c) if stat else ()
+        if kind:
+            text = f"[{'모두' if len(kind) > 9 else ', '.join(sorted(kind))}] " + text
+        return cost + title_of(c) + stat, text + (f"\n★ 어둠의 선물: {gift}" if gift else ""), base
+    choice = a[2] if a[0] == "cthun" else a[3]
+    title = h.GOD_LABEL.get(choice[0], str(choice[0]))
+    if a[0] == "cthun":
+        full = GOD_CARD[choice[0]]
+        more = "\n★ 지금은 수치가 4배!" if full.startswith("크툰") and len(g.p[0].used) == 4 else ""
+        return full, hs_data.INFO.get(full, ("", ""))[1] + more, full
+    if choice[0] in GOD_CARD:                  # 어둠의 부제, 제국의 잔재
+        full = GOD_CARD[choice[0]]
+        return full, hs_data.INFO.get(full, ("", ""))[1], full
+    card = g.p[0].hand[a[1]]
+    return title, hs_data.INFO.get(title, ("", ""))[1] or hs_data.INFO.get(card.name, ("", ""))[1], title if title in hs_data.INFO else card.name
+
+
+def explain(card):
+    cid, text, _ = hs_data.INFO.get(card.name, ("", "", ""))
+    school = hs_data.SCHOOLS.get(card.name)
+    stat = {"minion": f" {card.atk}/{card.hp}", "weapon": f" {card.atk}/{card.hp}",
+            "location": f" 내구도 {card.hp}"}.get(card.kind, "")
+    out = f"{title_of(card)} (비용 {card.cost}){stat}"
+    if card.kind == "minion" and h._races(card):
+        out += f"\n종족: {'모두' if len(h._races(card)) > 9 else ', '.join(sorted(h._races(card)))}"
+    if card.kind == "spell":
+        out += f"\n주문 속성: {school or '없음'}"
+    for key in card.keys:
+        if key.startswith("gift:"):
+            out += f"\n어둠의 선물: {key[5:]}"
+        elif key == "prepare" and "prepared" not in card.keys:
+            out += "\n준비: 오른쪽 내 덱으로 끌면 남은 마나를 써서 비용을 그보다 1 더 줄임 (한 번)"
+        elif key == "trade":
+            out += "\n교환성: 내 덱으로 끌면 마나 1로 다른 카드와 바꿈"
+        elif key.startswith("sp:"):
+            out += f"\n주문 공격력 +{key[3:]}"
+        elif key.startswith("seal:"):
+            out += "\n🔒 지금은 낼 수 없음"
+        elif key.startswith("trail:"):
+            name, text2 = TRAILS[key[6:]]
+            out += f"\n★ {name}: {text2}, 이후 다른 카드로 이어짐"
+    out += f"\n{text or h.TEXT.get(card.name) or '특별한 효과 없음'}"
+    if card.kind != "power" and card.name in PARTIAL:
+        out += "\n※ 간이 구현 (효과 일부 미적용)"
+    elif card.kind != "power" and card.name in hs_data.CARDS and not h.implemented(card):
+        out += "\n※ 능력치만 적용 (효과 미구현)"
+    return out
+
+
+class Screen:
+    def met(self, card):
+        """손에 든 카드의 추가 효과가 지금 내면 터지는지."""
+        r = h.ready(self.g, 0, card)
+        return bool(r and r[0])
+
+    def why_not(self, what):
+        # 누른 것이 지금 안 되는 이유.
+        g, me = self.g, self.g.p[0]
+        if what[0] == "hand" and what[1] < len(me.hand):
+            card = me.hand[what[1]]
+            if g.pending:
+                return "먼저 선택지를 골라 주세요"
+            if not g.can_pay(card):
+                return f"{card.name}: 마나가 부족해요 (비용 {g.cost(card)})"
+            if card.kind in ("minion", "location") and len(me.board) >= 7:
+                return "전장이 가득 찼어요"
+            return f"{card.name}: 지금은 낼 수 없어요"
+        if what == ("power",):
+            return "영웅 능력을 이미 썼어요" if me.power_used else "지금은 영웅 능력을 쓸 수 없어요"
+        if what[0] == "unit" and what[1] == 0 and what[2] >= 0:
+            u = me.board[what[2]]
+            if u.is_loc:
+                return f"{u.card.name}: 아직 쓸 수 없어요"
+            return u.card.name + (": 휴면 중이에요" if u.dormant else ": 얼어 있어요" if u.frozen else
+                                  ": 이미 공격했어요" if u.attacks else ": 이번 턴에는 공격할 수 없어요" if u.new else ": 공격할 수 없어요")
+        return ""
